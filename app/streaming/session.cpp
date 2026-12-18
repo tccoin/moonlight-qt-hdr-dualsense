@@ -65,7 +65,12 @@ CONNECTION_LISTENER_CALLBACKS Session::k_ConnCallbacks = {
     Session::clRumbleTriggers,
     Session::clSetMotionEventState,
     Session::clSetControllerLED,
-    Session::clSetAdaptiveTriggers
+    Session::clSetAdaptiveTriggers,
+#ifdef Q_OS_DARWIN
+    Session::clDualSenseHapticAudio
+#else
+    nullptr
+#endif
 };
 
 Session* Session::s_ActiveSession;
@@ -229,6 +234,14 @@ void Session::clSetMotionEventState(uint16_t controllerNumber, uint8_t motionTyp
     setMotionEventStateEvent.user.data1 = (void*)(uintptr_t)controllerNumber;
     setMotionEventStateEvent.user.data2 = (void*)(uintptr_t)((motionType << 16) | reportRateHz);
     SDL_PushEvent(&setMotionEventStateEvent);
+}
+
+void Session::clDualSenseHapticAudio(uint16_t sequence, const int8_t pcm[64])
+{
+    Session* session = s_ActiveSession;
+    if (session != nullptr) {
+        session->m_DualSenseHapticAudio.submitFrame(sequence, pcm);
+    }
 }
 
 void Session::clSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b)
@@ -1282,6 +1295,7 @@ private:
 
         // Finish cleanup of the connection state
         LiStopConnection();
+        m_Session->m_DualSenseHapticAudio.stop();
 
         // Perform a best-effort app quit
         if (shouldQuit) {
@@ -1784,6 +1798,8 @@ void Session::start()
 
     // We're now active
     s_ActiveSession = this;
+
+    m_DualSenseHapticAudio.start();
 
     // Initialize the gamepad code with our preferences
     // NB: m_InputHandler must be initialize before starting the connection.

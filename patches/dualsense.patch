@@ -1,0 +1,124 @@
+diff --git a/src/ControlStream.c b/src/ControlStream.c
+index 7e704d2..ba04df5 100644
+--- a/src/ControlStream.c
++++ b/src/ControlStream.c
+@@ -142,6 +142,7 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
+ #define PTYPE_RUMBLE_TRIGGER_DATA   0x5500 // Sunshine protocol extension
+ #define PTYPE_SET_MOTION_EVENT      0x5501 // Sunshine protocol extension
+ #define PTYPE_SET_RGB_LED           0x5502 // Sunshine protocol extension
++#define PTYPE_DUALSENSE_HAPTIC_AUDIO 0x5504
+ #define PTYPE_DS_ADAPTIVE_TRIGGERS  0x5503 // Sunshine protocol extension
+ 
+ #define PAYLOAD_REQUEST_IDR_FRAME     "\x00\x00"
+@@ -968,6 +969,49 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
+     }
+ }
+ 
++static void handleDualSenseHapticAudio(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
++    BYTE_BUFFER bb;
++    uint8_t version;
++    uint8_t controllerId;
++    uint16_t sequence;
++    uint16_t sampleRate;
++    uint16_t frameCount;
++    int8_t pcm[64];
++
++    // This extension is only valid on the encrypted Sunshine control stream and only when
++    // both endpoints negotiated support in their RTSP feature flags.
++    if (!IS_SUNSHINE() ||
++            !(SunshineFeatureFlags & SS_FF_DUALSENSE_HAPTIC_AUDIO) ||
++            ListenerCallbacks.dualSenseHapticAudio == NULL) {
++        Limelog("Ignoring unnegotiated DualSense haptic audio packet\n");
++        return;
++    }
++
++    if (packetLength != (int)(sizeof(*ctlHdr) + 72)) {
++        Limelog("Discarding malformed DualSense haptic audio packet: %d bytes\n", packetLength);
++        return;
++    }
++
++    BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr),
++                              packetLength - sizeof(*ctlHdr), BYTE_ORDER_LITTLE);
++    if (!BbGet8(&bb, &version) || !BbGet8(&bb, &controllerId) ||
++            !BbGet16(&bb, &sequence) || !BbGet16(&bb, &sampleRate) ||
++            !BbGet16(&bb, &frameCount) || !BbGetBytes(&bb, (uint8_t*)pcm, sizeof(pcm))) {
++        Limelog("Discarding truncated DualSense haptic audio packet\n");
++        return;
++    }
++
++    if (version != 1 || controllerId != 0 || sampleRate != 3000 || frameCount != 32) {
++        Limelog("Discarding unsupported DualSense haptic audio packet: version=%u controller=%u rate=%u frames=%u\n",
++                version, controllerId, sampleRate, frameCount);
++        return;
++    }
++
++    // This callback runs on the ENet receive thread and must return quickly. Consumers should
++    // copy the samples into a bounded queue before doing any synchronous device I/O.
++    ListenerCallbacks.dualSenseHapticAudio(sequence, pcm);
++}
++
+ static void controlReceiveThreadFunc(void* context) {
+     int err;
+ 
+@@ -1180,6 +1224,9 @@ static void controlReceiveThreadFunc(void* context) {
+             if (needsAsyncCallback(ctlHdr->type)) {
+                 queueAsyncCallback(ctlHdr, packetLength);
+             }
++            else if (ctlHdr->type == PTYPE_DUALSENSE_HAPTIC_AUDIO) {
++                handleDualSenseHapticAudio(ctlHdr, packetLength);
++            }
+             else if (ctlHdr->type == PTYPE_TERMINATION) {
+                 BYTE_BUFFER bb;
+ 
+diff --git a/src/Limelight-internal.h b/src/Limelight-internal.h
+index 6f8155d..b95c7c3 100644
+--- a/src/Limelight-internal.h
++++ b/src/Limelight-internal.h
+@@ -96,6 +96,10 @@ extern uint32_t EncryptionFeaturesEnabled;
+ // Client feature flags for x-ml-general.featureFlags SDP attribute
+ #define ML_FF_FEC_STATUS 0x01 // Client sends SS_FRAME_FEC_STATUS for frame losses
+ #define ML_FF_SESSION_ID_V1 0x02 // Client supports X-SS-Ping-Payload and X-SS-Connect-Data
++#define ML_FF_DUALSENSE_HAPTIC_AUDIO 0x04 // Client accepts DualSense haptic audio packets
++
++// Sunshine feature flags from x-ss-general.featureFlags
++#define SS_FF_DUALSENSE_HAPTIC_AUDIO 0x04 // Server sends DualSense haptic audio packets
+ 
+ #define UDP_RECV_POLL_TIMEOUT_MS 100
+ 
+diff --git a/src/Limelight.h b/src/Limelight.h
+index 367a86e..6a4b6d8 100644
+--- a/src/Limelight.h
++++ b/src/Limelight.h
+@@ -523,6 +523,10 @@ typedef void(*ConnListenerSetAdaptiveTriggers)(uint16_t controllerNumber, uint8_
+ // This callback is invoked to set a controller's RGB LED (if present).
+ typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b);
+ 
++// One 32-frame, 3 kHz signed 8-bit stereo haptic audio block. The PCM buffer is only valid
++// for the duration of the callback; implementations must copy it before returning.
++typedef void(*ConnListenerDualSenseHapticAudio)(uint16_t sequence, const int8_t pcm[64]);
++
+ typedef struct _CONNECTION_LISTENER_CALLBACKS {
+     ConnListenerStageStarting stageStarting;
+     ConnListenerStageComplete stageComplete;
+@@ -536,6 +540,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
+     ConnListenerSetMotionEventState setMotionEventState;
+     ConnListenerSetControllerLED setControllerLED;
+     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
++    ConnListenerDualSenseHapticAudio dualSenseHapticAudio;
+ } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
+ 
+ // Use this function to zero the connection callbacks when allocated on the stack or heap
+diff --git a/src/SdpGenerator.c b/src/SdpGenerator.c
+index cfa2d22..e685db3 100644
+--- a/src/SdpGenerator.c
++++ b/src/SdpGenerator.c
+@@ -144,6 +144,9 @@ static PSDP_OPTION getAttributesList(void) {
+     if (IS_SUNSHINE()) {
+         // Send client feature flags to Sunshine hosts
+         uint32_t moonlightFeatureFlags = ML_FF_FEC_STATUS | ML_FF_SESSION_ID_V1;
++        if (ListenerCallbacks.dualSenseHapticAudio != NULL) {
++            moonlightFeatureFlags |= ML_FF_DUALSENSE_HAPTIC_AUDIO;
++        }
+         snprintf(payloadStr, sizeof(payloadStr), "%" PRIu32, moonlightFeatureFlags);
+         err |= addAttributeString(&optionHead, "x-ml-general.featureFlags", payloadStr);
+ 
